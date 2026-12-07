@@ -46,7 +46,7 @@ from dolfinx.cpp.refinement import mark_maximum as _mark_maximum
 from dolfinx.cpp.refinement import uniform_refine as _uniform_refine
 from dolfinx.fem import CoordinateElement as _CoordinateElement
 from dolfinx.fem.element import _coordinate_element_from_basix
-from dolfinx.graph import AdjacencyList
+from dolfinx.graph import AdjacencyList, GeometricPartitioner, GraphPartitioner, HybridPartitioner
 from dolfinx.typing import Real
 
 __all__ = [
@@ -67,6 +67,7 @@ __all__ = [
     "cell_num_entities",
     "cell_num_vertices",
     "compute_cell_centroids",
+    "compute_entity_permutations",
     "compute_incident_entities",
     "compute_midpoints",
     "create_box",
@@ -103,12 +104,12 @@ PartitioningFunc = typing.Callable[
     [
         _MPI.Comm,
         int,
-        _cpp.graph.AdjacencyList_int64,
+        AdjacencyList[np.int64],
         npt.NDArray[np.int32] | None,
         npt.NDArray[np.int32] | None,
         bool,
     ],
-    _cpp.graph.AdjacencyList_int32 | AdjacencyList[np.int32],
+    AdjacencyList[np.int32],
 ]
 
 # float64 to match the C++ span<double> interface. Unlike
@@ -123,14 +124,22 @@ HybridPartitioningFunc = typing.Callable[
     [
         _MPI.Comm,
         int,
-        _cpp.graph.AdjacencyList_int64,
+        AdjacencyList[np.int64],
         npt.NDArray[np.float64],
         npt.NDArray[np.int32] | None,
         npt.NDArray[np.int32] | None,
         bool,
     ],
-    _cpp.graph.AdjacencyList_int32 | AdjacencyList[np.int32],
+    AdjacencyList[np.int32],
 ]
+
+_Partitioner = PartitioningFunc | GraphPartitioner | GeometricPartitioner | HybridPartitioner
+_MeshPartitioner = _Partitioner | tuple[_Partitioner, npt.NDArray[np.int32] | None] | None
+
+# Refinement re-distributes using the dual graph of the refined mesh
+# only, so it accepts a graph partitioner but not a geometric or hybrid
+# one: it has no cell positions to pass to them.
+_RefinePartitioner = PartitioningFunc | GraphPartitioner
 
 # A cell reordering function receives the local cell dual graph and
 # returns the new index of each cell.
@@ -139,7 +148,7 @@ CellReorderFunc = typing.Callable[[AdjacencyList[np.int32]], npt.NDArray[np.int3
 
 def create_geometric_cell_partitioner(
     part: GeometricPartitioningFunc,
-) -> _cpp.graph.GeometricPartitioner:
+) -> GeometricPartitioner:
     """Create a function to partition a mesh using cell positions.
 
     ``part`` is called by :func:`create_mesh` with each cell's centroid
@@ -159,22 +168,22 @@ def create_geometric_cell_partitioner(
 
     Args:
         part: A custom geometric graph partitioning function. The
-            built-in geometric partitioners (``dolfinx.cpp.graph``'s
+            built-in geometric partitioners (``dolfinx.graph``'s
             ``partition_morton``, ``partition_hilbert`` and
             ``partitioner_parmetis_geom``) already return a
-            :class:`~dolfinx.cpp.graph.GeometricPartitioner` and do not
+            :class:`~dolfinx.graph.GeometricPartitioner` and do not
             need to be wrapped.
 
     Return:
         Partitioning function, for use as :func:`create_mesh`'s
         ``partitioner`` argument.
     """
-    return _cpp.graph.create_geometric_cell_partitioner(part)
+    return GeometricPartitioner(_cpp.graph.create_geometric_cell_partitioner(part))
 
 
 def create_hybrid_cell_partitioner(
     part: HybridPartitioningFunc,
-) -> _cpp.graph.HybridPartitioner:
+) -> HybridPartitioner:
     """Create a function to partition a mesh using a hybrid partitioner.
 
     Unlike :func:`create_geometric_cell_partitioner`, the dual graph is
@@ -194,16 +203,16 @@ def create_hybrid_cell_partitioner(
 
     Args:
         part: A custom hybrid graph partitioning function. ParMETIS's
-            built-in hybrid partitioner (``dolfinx.cpp.graph``'s
+            built-in hybrid partitioner (``dolfinx.graph``'s
             ``partitioner_parmetis_hybrid``, i.e. ParMETIS `GeomKway`)
-            already returns a :class:`~dolfinx.cpp.graph.HybridPartitioner`
+            already returns a :class:`~dolfinx.graph.HybridPartitioner`
             and does not need to be wrapped.
 
     Return:
         Partitioning function, for use as :func:`create_mesh`'s
         ``partitioner`` argument.
     """
-    return _cpp.graph.create_hybrid_cell_partitioner(_wrap_partitioner(part))
+    return HybridPartitioner(_cpp.graph.create_hybrid_cell_partitioner(_wrap_partitioner(part)))
 
 
 def build_dual_graph(
@@ -397,6 +406,9 @@ class Topology:
         one integer per cell, for correcting element DOFs rather than
         quadrature points.
 
+        Not collective. Unpacked from the cell permutations (computed
+        if absent); creates no entities.
+
         Args:
             dim: Topological dimension of the entities, e.g. ``tdim - 1``
                 for facets. Must satisfy ``0 <= dim < tdim``.
@@ -422,6 +434,9 @@ class Topology:
         :attr:`dolfinx.fem.FiniteElement.needs_dof_transformations` is
         ``True``.
 
+        Not collective. The orientations follow from the global indices
+        of a cell's own vertices, so no mesh entities are created.
+
         Args:
             num_threads: Number of threads to use. Must be >= 1.
         """
@@ -443,90 +458,83 @@ class Topology:
         The returned data is used for packing coefficients and
         assembling of tensors. The bits of each integer encodes the
         number of reflections and permutations for each sub-entity of
-        the cell to be able to map it to the reference element. The
-        most significant bit marks a reversed cell (see
-        :meth:`cell_orientations`).
+        the cell to be able to map it to the reference element. On a
+        surface, four further bits mark the facets whose
+        degrees-of-freedom are negated (see :meth:`facet_orientations`).
+
+        Raises:
+            RuntimeError: If
+                :meth:`~dolfinx.mesh.Topology.create_cell_permutations`
+                has not been called, including on a rank that holds no
+                cells.
         """
         return self._cpp_object.get_cell_permutation_info()
 
-    def create_cell_orientations(self, orientations: npt.ArrayLike | None = None) -> None:
-        """Compute or set consistent orientation markers for manifolds.
+    def create_facet_orientations(self) -> None:
+        """Sign the facets on which two cells disagree on the normal.
 
-        The cells are not modified. On a surface, elements mapped by the
-        contravariant Piola map (e.g. Raviart-Thomas,
-        Brezzi-Douglas-Marini) are conforming only between cells whose
-        vertex orders give the same normal. On a manifold, these spaces
-        can therefore only be created once an orientation has been
-        computed or set with this call (see
-        :meth:`has_cell_orientations`). Lagrange and Nédélec spaces do
-        not need it. The result is read with :meth:`cell_orientations`.
+        On a manifold, elements mapped by the contravariant Piola map
+        (e.g. Raviart-Thomas, Brezzi-Douglas-Marini) are conforming only
+        across facets whose two cells agree on the normal, which the
+        vertex order of each cell fixes. Where they disagree, one cell
+        negates its degrees-of-freedom on that facet; only these have a
+        non-zero normal trace there. Cells are not reordered. As each
+        facet is treated on its own, surfaces that cannot be oriented,
+        such as a Möbius strip, work too.
 
-        If ``orientations`` is ``None``, one is computed from the vertex
-        orders alone, which additionally creates the edges it is computed
-        across. Which of its two orientations each connected surface gets
-        is then arbitrary, and depends on the partitioning. Pass
-        ``orientations`` when a consistent orientation is already known,
-        e.g. the outward normal of a closed surface; it is stored in the
-        same way, but is not checked for consistency between neighbouring
-        cells. On a mesh whose cells are consistently ordered, passing
-        all ``1`` keeps each cell's own vertex order.
+        Such spaces on a manifold can only be created after this call
+        (see :meth:`has_facet_orientations`); Lagrange and Nédélec spaces
+        do not need it. The signs are read with
+        :meth:`facet_orientations`.
 
         Warning:
-            Changing the orientation after creating such spaces
-            invalidates existing :class:`dolfinx.fem.Function` data on
-            them, as their degrees-of-freedom are not corrected.
+            Changing the signs after creating such spaces invalidates
+            existing :class:`dolfinx.fem.Function` data on them, as
+            their degrees-of-freedom are not corrected.
 
         Note:
-            Collective. The two branches do different collective work, so
-            ``orientations`` must be given on every rank or on none.
-
-        Args:
-            orientations: For each owned and ghost cell, ``-1`` if its
-                orientation is reversed relative to its vertex order and
-                ``1`` otherwise. A ghost cell must have the same
-                orientation as on its owner. If ``None``, a consistent
-                orientation is computed instead.
+            Collective.
 
         Raises:
-            ValueError: If the topological dimension is not 2, or
-                ``orientations`` does not have one entry per owned and
-                ghost cell.
-            RuntimeError: If no orientation is given and the surface is
-                not orientable, e.g. a Möbius strip, or an edge is shared
-                by more than two cells.
+            ValueError: If the topological dimension is not 2.
+            RuntimeError: If an edge is shared by more than two cells.
+                On every rank in Developer and Debug builds, otherwise
+                only on the ranks holding such an edge, while the others
+                return.
         """
-        self._cpp_object.create_cell_orientations(
-            None if orientations is None else np.asarray(orientations, dtype=np.int8)
-        )
+        self._cpp_object.create_facet_orientations()
 
-    def cell_orientations(self) -> npt.NDArray[np.int8]:
-        """Get the orientation of each cell relative to its surface.
+    def facet_orientations(self) -> npt.NDArray[np.int8]:
+        """Get the sign carried by each facet of each cell.
 
-        The orientation is set by :meth:`create_cell_orientations`.
-        Which of its two orientations each connected surface gets is
-        arbitrary, and depends on the partitioning. The basis functions
-        and the degrees-of-freedom change sign together, so the choice
-        changes no field.
+        See :meth:`create_facet_orientations`. Which of a facet's two
+        cells carries the sign, and how many facets are signed, follow
+        from the global numbering and so depend on the partitioning. The
+        space they define, and so the solution, does not.
 
         Returns:
-            For each owned and ghost cell, ``-1`` if its orientation is
-            reversed and ``1`` otherwise. All ``1`` if no orientation has
-            been computed or set (see :meth:`has_cell_orientations`).
+            For each owned and ghost cell and each of its facets, in
+            cell-local facet order and flattened row-wise, ``-1`` if the
+            degrees-of-freedom on that facet are negated and ``1``
+            otherwise. All ``1`` before :meth:`create_facet_orientations`
+            has been called. Signed facets do not mean the surface cannot
+            be oriented: a sphere with arbitrary vertex orders has many.
 
         Raises:
+            ValueError: If the topological dimension is not 2.
             RuntimeError: If the cell permutations have not been created
                 (see :meth:`create_cell_permutations`).
         """
-        return self._cpp_object.cell_orientations()
+        return self._cpp_object.facet_orientations()
 
-    def has_cell_orientations(self) -> bool:
-        """Check if a cell orientation has been computed or set.
+    def has_facet_orientations(self) -> bool:
+        """Check if the facet signs have been computed.
 
-        Function spaces whose basis depends on the cell orientation, e.g.
-        Raviart-Thomas on a manifold, can only be created once it has
-        (see :meth:`create_cell_orientations`).
+        A space whose basis depends on the facet signs, e.g.
+        Raviart-Thomas on a manifold, can only be created once they have
+        (see :meth:`create_facet_orientations`).
         """
-        return self._cpp_object.has_cell_orientations()
+        return self._cpp_object.has_facet_orientations()
 
     def get_entity_permutations(self, dim: int) -> npt.NDArray[np.uint8]:
         """Get the permutation integer for entities of a dimension.
@@ -985,6 +993,27 @@ def extract_cells_from_entities(
     )
 
 
+def compute_entity_permutations(
+    topology: Topology, dim: int, num_threads: int = 1
+) -> npt.NDArray[np.uint8]:
+    """Compute the permutation of each cell-local entity of a dimension.
+
+    Unlike :meth:`~dolfinx.mesh.Topology.create_entity_permutations`,
+    the result is not stored on the topology, and it is always computed
+    from the entities, never unpacked from the cell permutation info.
+    The entities of dimension ``dim`` must already exist.
+
+    Args:
+        topology: The topology.
+        dim: Topological dimension of the entities.
+        num_threads: Number of threads to use.
+
+    Returns:
+        Permutation of each cell-local entity, flattened row-wise.
+    """
+    return _cpp.mesh.compute_entity_permutations(topology._cpp_object, dim, num_threads)
+
+
 def compute_incident_entities(
     topology: Topology, entities: npt.NDArray[np.int32], d0: int, d1: int
 ) -> npt.NDArray[np.int32]:
@@ -1110,7 +1139,7 @@ def transfer_meshtag(
 
 def uniform_refine(
     msh: Mesh,
-    partitioner: Callable | None = None,
+    partitioner: _RefinePartitioner | None = None,
     ghost_mode: GhostMode = GhostMode.none,
 ) -> Mesh:
     """Uniformly refine a mesh.
@@ -1144,7 +1173,7 @@ def uniform_refine(
 def refine(
     msh: Mesh,
     edges: np.ndarray | None = None,
-    partitioner: Callable | IdentityPartitionerPlaceholder | None = (
+    partitioner: _RefinePartitioner | IdentityPartitionerPlaceholder | None = (
         IdentityPartitionerPlaceholder()
     ),
     option: RefinementOption = RefinementOption.parent_cell,
@@ -1190,9 +1219,6 @@ def refine(
     return Mesh(mesh1, ufl_domain), parent_cell, parent_facet
 
 
-_MeshPartitioner = Callable | tuple[Callable, npt.NDArray[np.int32] | None] | None
-
-
 @typing.overload
 def _wrap_partitioner(fn: None) -> None: ...
 
@@ -1208,14 +1234,10 @@ def _wrap_partitioner(fn: IdentityPartitionerPlaceholder) -> IdentityPartitioner
 def _wrap_partitioner(
     fn: Callable | IdentityPartitionerPlaceholder | None,
 ) -> Callable | IdentityPartitionerPlaceholder | None:
-    """Adapt a partitioner so it may return a graph.AdjacencyList.
+    """Adapt Python graphs and unwrap native partitioner handles."""
+    if isinstance(fn, (GraphPartitioner, GeometricPartitioner, HybridPartitioner)):
+        return fn._cpp_object
 
-    Opaque C++ partitioner handles (e.g. as returned by
-    ``graph.partitioner_scotch()``) are passed through unchanged:
-    ``create_mesh``'s nanobind binding recognises them specifically, and
-    wrapping one in a Python closure would silently demote it to the
-    slower raw-callable code path.
-    """
     if fn is None or isinstance(
         fn,
         (
@@ -1228,8 +1250,8 @@ def _wrap_partitioner(
         return fn
 
     @wraps(fn)
-    def _wrapped(*args):
-        dest = fn(*args)
+    def _wrapped(comm, nparts, local_graph, *args):
+        dest = fn(comm, nparts, AdjacencyList(local_graph), *args)
         return dest._cpp_object if isinstance(dest, AdjacencyList) else dest
 
     return _wrapped
@@ -1581,7 +1603,7 @@ def create_interval(
     points: npt.ArrayLike,
     dtype: npt.DTypeLike = default_real_type,
     ghost_mode: GhostMode = GhostMode.shared_facet,
-    partitioner: Callable | None = None,
+    partitioner: _Partitioner | None = None,
     gdim: int = 1,
 ) -> Mesh:
     """Create an interval mesh.
@@ -1604,9 +1626,9 @@ def create_interval(
     """
     if not (np.issubdtype(dtype, np.float32) or np.issubdtype(dtype, np.float64)):
         raise TypeError(f"Unsupported mesh geometry float type: {dtype}")
-    if partitioner is None and comm.size > 1:
-        partitioner = _cpp.graph.partitioner()
-    partitioner = _wrap_partitioner(partitioner)
+    partitioner_fn = _wrap_partitioner(partitioner)
+    if partitioner_fn is None and comm.size > 1:
+        partitioner_fn = _cpp.graph.partitioner()
     domain = ufl.Mesh(
         basix.ufl.element(
             "Lagrange",
@@ -1619,9 +1641,9 @@ def create_interval(
     )
     msh: _cpp.mesh.Mesh_float32 | _cpp.mesh.Mesh_float64
     if np.issubdtype(dtype, np.float32):
-        msh = _cpp.mesh.create_interval_float32(comm, nx, points, ghost_mode, partitioner, gdim)  # type: ignore[arg-type]
+        msh = _cpp.mesh.create_interval_float32(comm, nx, points, ghost_mode, partitioner_fn, gdim)  # type: ignore[arg-type]
     else:
-        msh = _cpp.mesh.create_interval_float64(comm, nx, points, ghost_mode, partitioner, gdim)  # type: ignore[arg-type]
+        msh = _cpp.mesh.create_interval_float64(comm, nx, points, ghost_mode, partitioner_fn, gdim)  # type: ignore[arg-type]
 
     return Mesh(msh, domain)
 
@@ -1631,7 +1653,7 @@ def create_unit_interval(
     nx: int,
     dtype: npt.DTypeLike = default_real_type,
     ghost_mode: GhostMode = GhostMode.shared_facet,
-    partitioner: Callable | None = None,
+    partitioner: _Partitioner | None = None,
     gdim: int = 1,
 ) -> Mesh:
     """Create a mesh on the unit interval.
@@ -1663,7 +1685,7 @@ def create_rectangle(
     cell_type: CellType = CellType.triangle,
     dtype: npt.DTypeLike = default_real_type,
     ghost_mode: GhostMode = GhostMode.shared_facet,
-    partitioner: Callable | None = None,
+    partitioner: _Partitioner | None = None,
     diagonal: DiagonalType = DiagonalType.right,
     gdim: int = 2,
 ) -> Mesh:
@@ -1690,9 +1712,9 @@ def create_rectangle(
     """
     if not (np.issubdtype(dtype, np.float32) or np.issubdtype(dtype, np.float64)):
         raise TypeError(f"Unsupported mesh geometry float type: {dtype}")
-    if partitioner is None and comm.size > 1:
-        partitioner = _cpp.graph.partitioner()
-    partitioner = _wrap_partitioner(partitioner)
+    partitioner_fn = _wrap_partitioner(partitioner)
+    if partitioner_fn is None and comm.size > 1:
+        partitioner_fn = _cpp.graph.partitioner()
     domain = ufl.Mesh(
         basix.ufl.element(
             "Lagrange",
@@ -1710,7 +1732,7 @@ def create_rectangle(
             points,  # type: ignore[arg-type]
             n,
             cell_type,
-            partitioner,
+            partitioner_fn,
             diagonal,
             gdim,
             ghost_mode,
@@ -1721,7 +1743,7 @@ def create_rectangle(
             points,  # type: ignore[arg-type]
             n,
             cell_type,
-            partitioner,
+            partitioner_fn,
             diagonal,
             gdim,
             ghost_mode,
@@ -1737,7 +1759,7 @@ def create_unit_square(
     cell_type: CellType = CellType.triangle,
     dtype: npt.DTypeLike = default_real_type,
     ghost_mode: GhostMode = GhostMode.shared_facet,
-    partitioner: Callable | None = None,
+    partitioner: _Partitioner | None = None,
     diagonal: DiagonalType = DiagonalType.right,
     gdim: int = 2,
 ) -> Mesh:
@@ -1782,7 +1804,7 @@ def create_box(
     cell_type: CellType = CellType.tetrahedron,
     dtype: npt.DTypeLike = default_real_type,
     ghost_mode: GhostMode = GhostMode.shared_facet,
-    partitioner: Callable | None = None,
+    partitioner: _Partitioner | None = None,
 ) -> Mesh:
     """Create a box mesh.
 
@@ -1803,9 +1825,9 @@ def create_box(
     """
     if not (np.issubdtype(dtype, np.float32) or np.issubdtype(dtype, np.float64)):
         raise TypeError(f"Unsupported mesh geometry float type: {dtype}")
-    if partitioner is None and comm.size > 1:
-        partitioner = _cpp.graph.partitioner()
-    partitioner = _wrap_partitioner(partitioner)
+    partitioner_fn = _wrap_partitioner(partitioner)
+    if partitioner_fn is None and comm.size > 1:
+        partitioner_fn = _cpp.graph.partitioner()
     domain = ufl.Mesh(
         basix.ufl.element(
             "Lagrange",
@@ -1818,9 +1840,9 @@ def create_box(
     )
     msh: _cpp.mesh.Mesh_float32 | _cpp.mesh.Mesh_float64
     if np.issubdtype(dtype, np.float32):
-        msh = _cpp.mesh.create_box_float32(comm, points, n, cell_type, partitioner, ghost_mode)  # type: ignore[arg-type]
+        msh = _cpp.mesh.create_box_float32(comm, points, n, cell_type, partitioner_fn, ghost_mode)  # type: ignore[arg-type]
     else:
-        msh = _cpp.mesh.create_box_float64(comm, points, n, cell_type, partitioner, ghost_mode)  # type: ignore[arg-type]
+        msh = _cpp.mesh.create_box_float64(comm, points, n, cell_type, partitioner_fn, ghost_mode)  # type: ignore[arg-type]
 
     return Mesh(msh, domain)
 
@@ -1833,7 +1855,7 @@ def create_unit_cube(
     cell_type: CellType = CellType.tetrahedron,
     dtype: npt.DTypeLike = default_real_type,
     ghost_mode: GhostMode = GhostMode.shared_facet,
-    partitioner: Callable | None = None,
+    partitioner: _Partitioner | None = None,
 ) -> Mesh:
     """Create a mesh of a unit cube.
 
