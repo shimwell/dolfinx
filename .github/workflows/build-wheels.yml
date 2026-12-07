@@ -344,7 +344,7 @@ jobs:
             pip -v install scikit-build-core nanobind &&
             PETSC_CONFIGURE_OPTIONS="--with-debugging=0 --with-fc=0
             --download-f2cblaslapack --with-superlu_dist-dir=/usr/local"
-            pip -v wheel petsc==3.26.0 -w /petsc-wheels &&
+            pip -v wheel petsc==3.26.2 -w /petsc-wheels &&
             pip install --quiet wheel &&
             auditwheel repair --exclude libmpi.so* -w /petsc-repaired /petsc-wheels/petsc-*.whl &&
             rm /petsc-wheels/petsc-*.whl &&
@@ -352,10 +352,10 @@ jobs:
             find /petsc-unpacked -name "libpetsc.so.*" -type f | xargs -I% patchelf --add-rpath '$ORIGIN/../../../..' % &&
             wheel pack /petsc-unpacked/* -d /petsc-wheels &&
             pip -v install --no-index --find-links=/petsc-wheels petsc &&
-            PIP_FIND_LINKS=/petsc-wheels pip -v wheel petsc4py==3.26.0 -w /petsc-wheels &&
+            PIP_FIND_LINKS=/petsc-wheels pip -v wheel petsc4py==3.26.2 -w /petsc-wheels &&
             pip -v install --no-index --find-links=/petsc-wheels petsc4py &&
             for PY in /opt/python/cp313-cp313 /opt/python/cp314-cp314; do
-              PIP_FIND_LINKS=/petsc-wheels $PY/bin/pip wheel petsc4py==3.26.0 -w /petsc-wheels || exit 1;
+              PIP_FIND_LINKS=/petsc-wheels $PY/bin/pip wheel petsc4py==3.26.2 -w /petsc-wheels || exit 1;
             done &&
             pip install patchelf wheel &&
             for W in /petsc-wheels/petsc4py-*.whl; do
