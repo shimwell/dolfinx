@@ -325,8 +325,8 @@ jobs:
               -Denable_openmp=OFF &&
             cmake --build superlu_dist-build-dir/ &&
             cmake --install superlu_dist-build-dir/ &&
-            curl -L https://github.com/ornladios/ADIOS2/archive/refs/tags/v2.12.1.tar.gz | tar -xz &&
-            cmake -G Ninja -S ADIOS2-2.12.1 -B adios2-build-dir/ \
+            curl -L https://github.com/ornladios/ADIOS2/archive/refs/tags/v2.13.0.tar.gz | tar -xz &&
+            cmake -G Ninja -S ADIOS2-2.13.0 -B adios2-build-dir/ \
               -DCMAKE_INSTALL_PREFIX=/usr/local \
               -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=ON \
