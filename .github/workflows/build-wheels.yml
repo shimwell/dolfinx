@@ -266,12 +266,6 @@ jobs:
             CMAKE_GENERATOR=Ninja
 
           # DOLFINx C++ and its dependencies
-          # petsc and petsc4py need to be at least 3.26.0 for petsc!9573.
-          # Without it petsc4py.get_config() returns the PETSC_DIR recorded when
-          # the wheel was built, a pip build isolation directory that no longer
-          # exists, so dolfinx.fem.petsc.get_petsc_lib() cannot find libpetsc
-          # and test_petsc_custom_assembler.py fails to import.
-          # https://gitlab.com/petsc/petsc/-/merge_requests/9573
           # PETSC_DIR is deliberately not set when building petsc4py. With it
           # set, petsc4py's setup.py drops petsc from Requires-Dist, so the
           # wheel installs without libpetsc. Unset, the isolated build installs
