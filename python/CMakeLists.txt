@@ -25,8 +25,6 @@ add_feature_info(
   "Add linker search paths to rpath of dolfinx target. Packagers may want to set to FALSE."
 )
 
-<<<<<<< ours
-=======
 option(
   DOLFINX_BUNDLE_CPP_LIBRARY
   "Bundle the DOLFINx C++ library in the Python package."
@@ -38,9 +36,6 @@ add_feature_info(
   "Bundle the DOLFINx C++ library in the Python package."
 )
 
-feature_summary(WHAT ALL)
-
->>>>>>> theirs
 # Detect the installed nanobind package and import it into CMake
 execute_process(
   COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
